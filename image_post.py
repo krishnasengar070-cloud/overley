@@ -1,9 +1,12 @@
 # Python | Telegram bot | Python 3.11+ | Pillow and FFmpeg
 import io
+import logging
+import subprocess
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from media import GAP_RATIO, GLASS_WIDTH, MediaError, make_rim, run
+from media import GAP_RATIO, GLASS_WIDTH, MediaError, make_rim
 
 
 def read_still(path):
@@ -13,6 +16,8 @@ def read_still(path):
                 raise MediaError("Please send an image under 40 megapixels.")
             if getattr(src, "is_animated", False):
                 raise MediaError("Please send a still image for this layout.")
+            if src.mode == "RGB":
+                return ImageOps.exif_transpose(src)
             image = ImageOps.exif_transpose(src).convert("RGBA")
             background = Image.new("RGB", image.size, "black")
             background.paste(image, mask=image.getchannel("A"))
@@ -84,7 +89,7 @@ def glass_panel(photo, inset):
     return reflection
 
 
-def render_image_post(source, header, watermark, output):
+def compose_image(source, header, watermark):
     main = read_still(source)
     banner = read_still(header)
     # Match the reference's portrait canvas, keeping both complete images in view.
@@ -101,6 +106,8 @@ def render_image_post(source, header, watermark, output):
     main_width = round(header_panel.width * 0.95)
     inset = max(1, round(main_width * (GLASS_WIDTH + GAP_RATIO)))
     photo = fit(main, main_width - 2 * inset, round(height * 0.80) - header_panel.height - gap - 2 * inset)
+    main.close()
+    banner.close()
     main_panel = glass_panel(photo, inset)
     if watermark:
         draw_watermark(photo, watermark, width)
@@ -111,10 +118,37 @@ def render_image_post(source, header, watermark, output):
     top = (height - header_panel.height - gap - main_panel.height) // 2
     canvas.paste(header_panel, ((width - header_panel.width) // 2, top), rounded)
     canvas.paste(main_panel, ((width - main_panel.width) // 2, top + header_panel.height + gap))
-    still = Path(output).with_suffix(".png")
-    canvas.save(still)
-    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-framerate", "1", "-i", str(still),
-         "-vf", "tpad=stop_mode=clone:stop_duration=12,fps=24", "-frames:v", "288",
-         "-an", "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast",
-         "-tune", "stillimage", "-crf", "15", "-threads", "2", "-pix_fmt", "yuv420p",
-         "-movflags", "+faststart", str(output)])
+    return canvas
+
+
+def encode_step(args, stage):
+    try:
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args],
+                       capture_output=True, check=True, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        logging.warning("Image export timed out during %s after 90 seconds", stage)
+        raise MediaError("This image export timed out. The next image will be processed.") from exc
+    except subprocess.CalledProcessError as exc:
+        logging.error("Image export %s exited with code %s: %s", stage, exc.returncode,
+                      exc.stderr.decode(errors="replace")[-1600:])
+        raise MediaError("Could not export this image. The next image will be processed.") from exc
+
+
+def render_image_post(source, header, watermark, output):
+    output = Path(output)
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        still = Path(folder) / "frame.bmp"
+        clip = Path(folder) / "second.mp4"
+        with compose_image(source, header, watermark) as canvas:
+            canvas.save(still)
+        # Encode one second once. Repeat the encoded packets to keep 24 fps
+        # and the full resolution without encoding 288 identical frames.
+        encode_step(["-framerate", "24", "-threads", "1", "-i", str(still), "-filter_threads", "1",
+                     "-vf", "loop=loop=23:size=1:start=0,setpts=N/(24*TB)", "-r", "24",
+                     "-frames:v", "24", "-an", "-map_metadata", "-1",
+                     "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                     "-bf", "0", "-crf", "15", "-threads", "1", "-pix_fmt", "yuv420p",
+                     str(clip)], "encode")
+        encode_step(["-stream_loop", "11", "-i", str(clip), "-map", "0:v:0",
+                     "-c:v", "copy", "-map_metadata", "-1", "-movflags", "+faststart",
+                     str(output)], "repeat")
