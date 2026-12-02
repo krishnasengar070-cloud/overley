@@ -68,7 +68,7 @@ def make_rim(size, rim, inset, radius, target):
     glints = Image.new("RGBA", size, "white")
     glints.putalpha(ImageChops.multiply(sheen, layer.getchannel("A").point(
         lambda alpha: 255 if 0 < alpha < 255 else 0)))
-    Image.alpha_composite(layer, glints).save(target)
+    Image.alpha_composite(layer, glints).save(target, format="PNG")
 
 
 def inspect_video(source: Path):
