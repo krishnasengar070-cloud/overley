@@ -14,6 +14,7 @@ from telegram import ReplyKeyboardMarkup, ReplyParameters, Update
 from telegram.error import TelegramError, NetworkError, BadRequest
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
+from image_post import read_still, render_image_post
 from media import MediaError, inspect_video, render, prepare_logo, preview_mark, placement_preview
 
 ROOT = Path(tempfile.gettempdir()) / "telegram-glass-video-jobs"
@@ -21,8 +22,107 @@ LIMIT = 20 * 1024 * 1024
 HELP_BUTTON = "How to use"
 SET_BG = "Set background"
 REMOVE_BG = "Remove background"
+IMAGE_MENU = "Image to video"
+BANNER = "Set username image"
+WATERMARK = "Set watermark"
+CLEAR_MARK = "Remove watermark"
+BACK = "Main keyboard"
+IMAGE_KEYS = ReplyKeyboardMarkup([[BANNER, WATERMARK], [CLEAR_MARK, BACK]], resize_keyboard=True)
+
+
+async def image_menu(update, context):
+    message = update.effective_message
+    for key in ("editor", "pending_position", "pending_background_choice", "awaiting_logo", "awaiting_background", "image_prompt"):
+        context.user_data.pop(key, None)
+    action = message.text
+    user = update.effective_user.id
+    db = context.bot_data["database"]
+    if action == BACK:
+        await message.reply_text("Send a video or image when ready.", reply_markup=KEYBOARD)
+        return
+    if action in (BANNER, WATERMARK):
+        context.user_data["image_prompt"] = (update.effective_chat.id, action)
+        text = ("Send the username image as a file to preserve its original detail." if action == BANNER
+                else "Send the watermark text for the bottom center (up to 80 characters).")
+        await message.reply_text(text, reply_markup=IMAGE_KEYS)
+        return
+    if action == CLEAR_MARK:
+        with db:
+            db.execute("UPDATE image_posts SET watermark='' WHERE user_id=?", (user,))
+    row = db.execute("SELECT banner, watermark FROM image_posts WHERE user_id=?", (user,)).fetchone()
+    text = ("Username image saved. Send any main image to get a 12-second video." if row and row[0]
+            else "Tap Set username image and upload your top banner once. Then send your main image.")
+    mark = row[1] if row and row[1] else "off"
+    await message.reply_text(f"{text}\nBottom watermark: {mark}", reply_markup=IMAGE_KEYS)
+
+
+async def image_text(update, context):
+    message = update.effective_message
+    prompt = context.user_data.get("image_prompt")
+    if prompt != (update.effective_chat.id, WATERMARK):
+        if prompt == (update.effective_chat.id, BANNER):
+            await message.reply_text("Send your username image, or use /cancel.", reply_markup=IMAGE_KEYS)
+        else:
+            await start(update, context)
+        return
+    name = " ".join(message.text.split())
+    if not 1 <= len(name) <= 80:
+        await message.reply_text("Use 1 to 80 characters.", reply_markup=IMAGE_KEYS)
+        return
+    db = context.bot_data["database"]
+    with db:
+        db.execute("INSERT INTO image_posts(user_id, watermark) VALUES(?,?) ON CONFLICT(user_id) "
+                   "DO UPDATE SET watermark=excluded.watermark", (update.effective_user.id, name))
+    context.user_data.pop("image_prompt")
+    await message.reply_text("Bottom watermark saved.", reply_markup=IMAGE_KEYS)
+
+
+async def process_image(update, context, item, saving):
+    message = update.effective_message
+    db = context.bot_data["database"]
+    user = update.effective_user.id
+    settings = db.execute("SELECT banner, watermark FROM image_posts WHERE user_id=?", (user,)).fetchone()
+    if not saving and not (settings and settings[0]):
+        await message.reply_text("Tap Set username image and upload your banner first.", reply_markup=IMAGE_KEYS)
+        return
+    status = await message.reply_text("Saving username image…" if saving else "⌛ Creating your 12-second video…")
+    try:
+        with tempfile.TemporaryDirectory(prefix="job-", dir=ROOT) as folder:
+            source = Path(folder) / "input"
+            remote = await context.bot.get_file(item.file_id)
+            await remote.download_to_drive(source, read_timeout=120)
+            if saving:
+                await asyncio.to_thread(read_still, source)
+                with db:
+                    db.execute("INSERT INTO image_posts(user_id,banner) VALUES(?,?) ON CONFLICT(user_id) "
+                               "DO UPDATE SET banner=excluded.banner", (user, item.file_id))
+                context.user_data.pop("image_prompt", None)
+                await message.reply_text("Username image saved. Send your main image now.", reply_markup=IMAGE_KEYS)
+                return
+            banner = Path(folder) / "banner"
+            remote = await context.bot.get_file(settings[0])
+            await remote.download_to_drive(banner, read_timeout=120)
+            result = Path(folder) / "image-post.mp4"
+            await asyncio.to_thread(render_image_post, source, banner, settings[1], result)
+            with result.open("rb") as stream:
+                await message.reply_video(stream, filename=result.name, supports_streaming=True,
+                                          read_timeout=180, write_timeout=180, reply_markup=IMAGE_KEYS)
+    except MediaError as exc:
+        await message.reply_text(str(exc), reply_markup=IMAGE_KEYS)
+    except TelegramError:
+        await message.reply_text("Transfer failed. Please send the image again.", reply_markup=IMAGE_KEYS)
+    except Exception:
+        logging.exception("Image processing failed")
+        await message.reply_text("Image processing failed. Try another image.", reply_markup=IMAGE_KEYS)
+    finally:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+
+
 KEYBOARD = ReplyKeyboardMarkup(
-    [[SET_BG], ["Logo mode", "Background + logo"], ["Change logo", "Logo off"],
+    [[SET_BG, IMAGE_MENU], ["Logo mode", "Background + logo"], ["Change logo", "Logo off"],
      ["Adjust logo", HELP_BUTTON], ["/cancel"]],
     resize_keyboard=True, is_persistent=True,
 )
@@ -47,7 +147,7 @@ GUIDE = (
     "so framing can differ from the portrait preview. Background + logo exports in 9:16.\n\n"
     "5. Send one video or a batch. Results arrive one at a time. If Telegram’s preview looks unusual, "
     "save the MP4 and open it in your gallery. Use Change logo to replace the logo, Logo off to disable it, "
-    "or Set background again to remove the background."
+    "or Set background again to remove the background.\n\n6. Tap Image to video, then Set username image. Upload your banner once. Set watermark saves optional bottom-center text. Send each main image as a file for the best quality. Each becomes a 12-second portrait MP4."
 )
 
 
@@ -68,6 +168,7 @@ class StartupApplication(Application):
 
 
 async def start(update: Update, context):
+    context.user_data.pop("image_prompt", None)
     context.user_data.pop("editor", None)
     await update.effective_message.reply_text(
         "Send a video to add a reflective glass frame. Tap the keyboard icon beside the message field to see all options.",
@@ -75,16 +176,19 @@ async def start(update: Update, context):
 
 
 async def show_commands(update, context):
+    context.user_data.pop("image_prompt", None)
     await update.effective_message.reply_text(
         "Choose a command below. Set background toggles your saved background. "
         "Use /cancel to exit setup.", reply_markup=KEYBOARD)
 
 
 async def show_help(update: Update, context):
+    context.user_data.pop("image_prompt", None)
     await update.effective_message.reply_text(GUIDE, reply_markup=KEYBOARD)
 
 
 async def logo_mode(update, context):
+    context.user_data.pop("image_prompt", None)
     context.user_data.pop("editor", None)
     user = update.effective_user.id
     db = context.bot_data["database"]
@@ -116,6 +220,7 @@ async def logo_mode(update, context):
 
 
 async def choose_background(update: Update, context):
+    context.user_data.pop("image_prompt", None)
     context.user_data.pop("editor", None)
     context.user_data.pop("pending_background_choice", None)
     context.user_data.pop("pending_position", None)
@@ -131,6 +236,7 @@ async def choose_background(update: Update, context):
 
 
 async def cancel_setup(update: Update, context):
+    context.user_data.pop("image_prompt", None)
     context.user_data.pop("editor", None)
     context.user_data.pop("awaiting_background", None)
     context.user_data.pop("pending_background_choice", None)
@@ -140,6 +246,7 @@ async def cancel_setup(update: Update, context):
 
 
 async def remove_background(update: Update, context):
+    context.user_data.pop("image_prompt", None)
     context.user_data.pop("awaiting_background", None)
     db = context.bot_data["database"]
     with db:
@@ -265,6 +372,24 @@ async def process(update: Update, context):
     setup = context.user_data.get("awaiting_logo")
     saving_logo = setup and setup[0] == update.effective_chat.id
     item = message.video or message.animation or message.document or (message.photo[-1] if message.photo else None)
+    chat = update.effective_chat.id
+    prompt = context.user_data.get("image_prompt")
+    photo = bool(message.photo or (message.document and (
+        (message.document.mime_type or "").startswith("image/") or
+        Path(message.document.file_name or "").suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"})))
+    if not saving_logo and context.user_data.get("awaiting_background") != chat:
+        if prompt == (chat, WATERMARK):
+            await message.reply_text("Send your watermark as text, or use /cancel.", reply_markup=IMAGE_KEYS)
+            return
+        if photo:
+            if item.file_size and item.file_size > LIMIT:
+                await message.reply_text("Please send an image up to 20 MB.", reply_markup=IMAGE_KEYS)
+                return
+            await process_image(update, context, item, prompt == (chat, BANNER))
+            return
+        if prompt == (chat, BANNER):
+            await message.reply_text("Send a still image for the banner, or use /cancel.", reply_markup=IMAGE_KEYS)
+            return
     if not saving_logo and not (message.video or (message.document and (message.document.mime_type or "").startswith("video/"))):
         await start(update, context)
         return
@@ -387,6 +512,8 @@ def main():
     app.add_handler(MessageHandler(filters.Text([REMOVE, KEEP]), choose_logo_background))
     app.add_handler(MessageHandler(filters.Text(["Adjust logo", "Top half", "Bottom half"]), open_editor))
     app.add_handler(MessageHandler(filters.Text([label for row in EDIT_ROWS for label in row]), edit_logo))
+    app.add_handler(CommandHandler("image", image_menu))
+    app.add_handler(MessageHandler(filters.Text([IMAGE_MENU, BANNER, WATERMARK, CLEAR_MARK, BACK]), image_menu))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("commands", show_commands))
     app.add_handler(MessageHandler(filters.Text(["Commands"]), show_commands))
@@ -399,6 +526,7 @@ def main():
     app.add_handler(MessageHandler(filters.Text([HELP_BUTTON]), show_help))
     app.add_handler(MessageHandler(filters.Text(["Logo mode", "Background + logo", "Change logo", "Logo off"]), logo_mode))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.ALL | filters.ANIMATION | filters.PHOTO, process))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, image_text))
     app.add_handler(MessageHandler(filters.ALL, start))
     data_dir = Path(os.environ.get("BOT_DATA_DIR", "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -421,6 +549,8 @@ def main():
             if "y_pct" not in columns:
                 db.execute("ALTER TABLE logos ADD COLUMN y_pct INTEGER NOT NULL DEFAULT 12")
                 db.execute("UPDATE logos SET y_pct=88 WHERE position='bottom'")
+        db.execute("CREATE TABLE IF NOT EXISTS image_posts (user_id INTEGER PRIMARY KEY, "
+                   "banner TEXT, watermark TEXT NOT NULL DEFAULT '')")
         app.bot_data["database"] = db
         try:
             app.run_polling(allowed_updates=["message"])
